@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 投稿队伍代码
+    url: https://github.com/wk321425/coco-ww-char-code#-如何导出与提交队伍配置-pr-教程
+    about: 队伍代码走 Pull Request, 看这里的步骤
+  - name: 反馈问题
+    url: https://github.com/wk321425/coco-ww/issues
+    about: 程序的问题请到 coco-ww 那边提

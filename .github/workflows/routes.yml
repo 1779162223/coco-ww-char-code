@@ -1,0 +1,69 @@
+name: Collect Routes
+
+# 刷声骸路线: 收投稿(用 .github/ISSUE_TEMPLATE/route.yml 开的 issue)存进 routes/, 生成 coco-ww 读的 routes.json
+on:
+  issues:
+    types: [opened, edited]
+  push:
+    branches: [main]
+    paths: ['routes/**', 'scripts/routes.py']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+# 一个一个来; 默认只留一个在排队的, 同时来几条投稿会丢, 所以要 max
+concurrency:
+  group: routes
+  queue: max
+
+jobs:
+  collect:
+    if: >-
+      github.event_name != 'issues' ||
+      ((contains(github.event.issue.body, '### 路线文件') || startsWith(github.event.issue.title, '刷声骸路线')) &&
+       (github.event.action == 'opened' || github.event.changes.body))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Known sets and maps
+        run: |
+          mkdir -p "$RUNNER_TEMP/known"
+          for file in sets/sets.json maps.json; do
+            curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/known/$(basename "$file")" \
+              "https://raw.githubusercontent.com/wk321425/coco-ww/main/assets/map_overlay/$file"
+          done
+
+      # 投稿的内容只让脚本从事件文件里读, 不往命令里填
+      - name: Collect and push
+        id: collect
+        env:
+          EVENT: ${{ github.event_name }}
+          NUMBER: ${{ github.event.issue.number }}
+        run: bash scripts/routes_push.sh
+
+      - name: Reply
+        if: github.event_name == 'issues'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number }}
+          ACCEPTED: ${{ steps.collect.outputs.accepted }}
+        run: |
+          if [ -s "$RUNNER_TEMP/reply.md" ]; then
+            gh issue comment "$NUMBER" -R "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/reply.md"
+          fi
+          if [ "$ACCEPTED" = true ]; then
+            gh issue close "$NUMBER" -R "$GITHUB_REPOSITORY"
+          fi
+
+      - name: Say it broke
+        if: failure() && github.event_name == 'issues'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number }}
+        run: gh issue comment "$NUMBER" -R "$GITHUB_REPOSITORY" --body "收录程序出错了, 不是你的问题。过一会儿编辑一下这条投稿, 会再收一次。"
