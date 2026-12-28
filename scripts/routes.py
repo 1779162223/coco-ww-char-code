@@ -1,12 +1,16 @@
-"""收录玩家投稿的刷声骸路线, 生成 coco-ww 读的索引 routes.json。只用标准库, 由 .github/workflows/routes.yml 跑。
+"""玩家投稿的刷声骸路线: 查格式, 仓库主人审核通过了才收, 生成 coco-ww 读的索引 routes.json。只用标准库, 由 .github/workflows/routes.yml 跑。
 
-  routes.py collect <known> <event.json> <reply.md>  收一条投稿(GitHub 的 issues 事件), 回复写进 reply.md, 再生成索引
-  routes.py build <known>                            只生成索引(手动加、删了 routes/ 里的文件以后)
+  routes.py submit <known> <event.json> <reply.md>  有人投稿、改了投稿(GitHub 的 issues 事件): 只查格式, 回复写进 reply.md, 什么都不存
+  routes.py review <known> <event.json> <reply.md>  主人点了回复里的方框(issue_comment 事件): 通过就存进 routes/, 再生成索引
+  routes.py build <known>                           只生成索引(手动加、删了 routes/ 里的文件以后)
+
+submit 和 review 的结果写成输出 state: pending 等审核 / same 和收着的一样 / refused 格式不对 / accepted / rejected / stale 审核时又改过 / ignored
 
 known: 一个文件夹, 放着 coco-ww 的 sets.json 和 maps.json(有哪些套装、哪些地图)。
 投稿谁都能交, 全当不可信的: 附件只从 GitHub 自己的附件地址下, 格式照 coco-ww 导入时的规矩查
 (src/mapoverlay/trails.py 的 parse, 上限要跟着它改), 存的是查过的值重新写出来的, 不存原文件。
 """
+import hashlib
 import json
 import os
 import re
@@ -23,7 +27,11 @@ FORMAT = 'coco_map_route'
 MOST_POINTS, MOST_BYTES, FARTHEST = 1000, 1 << 20, 1e6
 KINDS, LEVELS, WORLD = range(1, 7), (-1, 0, 1), 8  # 标记图标 / 地下、没标、高处 / 以前导出的没写地图, 算大世界
 MOST_AUTHOR, MOST_NOTE = 20, 60
-MOST_EACH, MOST_A_DAY, DAY = 100, 20, 86400  # 一个 GitHub 账号最多几条、一天最多几条
+MOST_EACH = 100  # 一个 GitHub 账号最多几条
+YES, NO = '通过, 收进工坊', '不收'  # 等待审核的回复里的两个方框
+BOT = 'github-actions[bot]'
+MARK = re.compile(r'<!-- coco-route ([0-9a-f]{64}) -->')
+SHOWN = 'set', 'points', 'author', 'version', 'note'
 
 ATTACHMENT = re.compile(r'https://github\.com/user-attachments/files/\d{1,20}/[\w.%+-]{1,200}', re.ASCII)
 LINK = re.compile(r'https?:|www\.|\w\.(?:com|cn|net|org|top|xyz|cc|vip|me|io)\b', re.IGNORECASE)
@@ -39,9 +47,9 @@ class Refused(Exception):
 # --- 查 -----------------------------------------------------------------------------------
 
 def read_known(folder):
-    """(套装名 -> 编号, 有哪几张地图)。"""
+    """(套装名 -> 编号, 地图 -> 名字)。"""
     sets, maps = (json.loads((Path(folder) / file).read_text(encoding='utf-8')) for file in ('sets.json', 'maps.json'))
-    return {row['name']: row['id'] for row in sets}, {row['id'] for row in maps}
+    return {row['name']: row['id'] for row in sets}, {row['id']: row['name'] for row in maps}
 
 
 def check(content, known):
@@ -147,34 +155,77 @@ def build(known):
     print(f'routes.json: {len(rows)} 条')
 
 
-def collect(event, known):
-    """收一条, 存进 routes/<套装编号>-<投稿编号>.json; 改了投稿再来就换掉原来那条。返回给他的回复, 没变化是空的。"""
-    issue = event['issue']
+def look(issue, known):
+    """查一条投稿, 什么都不存。返回 (路线, 该存成哪个文件, 这条投稿现在收着的 {文件名: 路线}, 别人的 {文件名: 路线})。"""
     number, by, body = int(issue['number']), str(issue['user']['login']), issue['body'] or ''
     filled, links = answers(body), set(ATTACHMENT.findall(body))
     if len(links) != 1:
-        raise Refused('一次只能交一条, 只留一个文件。' if links else '没看到路线文件。编辑这条投稿, 把导出的 .json 拖进去。')
+        raise Refused('一次只能交一条, 只留一个文件。' if links else '没看到路线文件, 把导出的 .json 拖进来。')
     route = {**check(download(links.pop()), known), 'note': clean(filled.get('一句话说明'), MOST_NOTE), 'by': by,
              'time': _seconds(issue['updated_at'])}
     if LINK.search(route['author']) or LINK.search(route['note']):
         raise Refused('作者和说明里不能放链接。')
     route['author'] = route['author'] or clean(by, MOST_AUTHOR)
-    file = f"{known[0][route['set']]}-{number}.json"
     others = routes(known)
     old = {name: others.pop(name) for name in list(others) if name.endswith(f'-{number}.json')}
-    if old.keys() == {file} and {**old[file], 'time': 0} == {**route, 'time': 0}:
-        return ''
     if any((other['set'], other['points']) == (route['set'], route['points']) for other in others.values()):
         raise Refused('工坊里已经有一模一样的路线了。')
-    mine = [other['time'] for other in others.values() if other['by'].lower() == by.lower()]
-    if len(mine) >= MOST_EACH or sum(time > route['time'] - DAY for time in mine) >= MOST_A_DAY:
-        raise Refused(f'交得太多了: 一天最多 {MOST_A_DAY} 条, 一共最多 {MOST_EACH} 条。')
+    return route, f"{known[0][route['set']]}-{number}.json", old, others
+
+
+def stamp(route):
+    """这一版的指纹, 记在等待审核的回复里: 主人点的时候内容得还是他看到的那版。"""
+    return hashlib.sha256(json.dumps([route[key] for key in SHOWN], ensure_ascii=False).encode()).hexdigest()
+
+
+def submit(event, known):
+    """新投稿, 或者改了投稿: 只查, 不收。返回 (结果, 回复)。"""
+    route, file, old, others = look(event['issue'], known)
+    if old.keys() == {file} and stamp(old[file]) == stamp(route):
+        return 'same', '和工坊里现在的一样, 不用再审核。'
+    if sum(other['by'].lower() == route['by'].lower() for other in others.values()) >= MOST_EACH:
+        raise Refused(f'交得太多了, 一个账号最多 {MOST_EACH} 条。')
+    places = Counter(point[4] for point in route['points'])
+    now = next(iter(old.values()), None)
+    # 他写的字都放在代码块里, 不会变成链接、@人或者方框
+    return 'pending', '\n'.join((
+        '等待审核: 格式没问题, 仓库主人通过后才会进工坊。' + (f'通过前, 工坊里还是原来那版({brief(now)})。' if now else ''), '',
+        '```text', f"套装: {route['set']}", f"作者: {route['author']}", f"版本: {route['version'] or '没写'}",
+        f"点数: {len(route['points'])} ({', '.join(f'{known[1][place]} {count}' for place, count in sorted(places.items()))})",
+        f"说明: {route['note'] or '没写'}", '```', '',
+        f"@{event['repository']['owner']['login']} 点一个方框就行(别人点了不算)。想先看路线, 下载上面的文件, 在 coco-ww 里导入。", '',
+        f'- [ ] {YES}', f'- [ ] {NO}', '', f'<!-- coco-route {stamp(route)} -->'))
+
+
+def review(event, known):
+    """有人改了评论: 只认仓库主人在机器人的回复里刚点上的方框。返回 (结果, 回复)。"""
+    comment, issue = event['comment'], event['issue']
+    seen = MARK.search(comment['body'] or '')
+    chosen = ticked(comment['body']) - ticked(event.get('changes', {}).get('body', {}).get('from'))
+    if (event['sender']['login'] != event['repository']['owner']['login'] or comment['user']['login'] != BOT
+            or 'pull_request' in issue or not seen or len(chosen) != 1):
+        return 'ignored', ''
+    if chosen == {NO}:
+        kept = any((ROOT / 'routes').glob(f"*-{int(issue['number'])}.json"))
+        return 'rejected', ('审核没通过, 这条不收。' + '工坊里还是原来那版。' * kept +
+                            '\n\n改好后直接编辑这条投稿, 会重新排队审核。')
+    route, file, old, _ = look(issue, known)
+    if stamp(route) != seen[1]:
+        return 'stale', '没收: 投稿在审核的时候又改过了。等最新一版的回复出来, 在那条里点。'
     for name in old:
         (ROOT / 'routes' / name).unlink()
     write_route(ROOT / 'routes' / file, route)
-    version = f" v{route['version']}" if route['version'] else ''
-    return (f"已收录: {route['set']}{version}, {len(route['points'])} 个点。几分钟后在 coco-ww 的路线工坊里就能看到。\n\n"
-            '想换成新的, 编辑这条投稿、换掉文件就行。')
+    return 'accepted', (f"审核通过, 已收录: {route['set']} {brief(route)}。几分钟后在 coco-ww 的路线工坊里就能看到。\n\n"
+                        '想换成新的, 编辑这条投稿、换掉文件, 审核通过后换上。')
+
+
+def ticked(body):
+    """点上了哪几个方框。"""
+    return {match[1] for match in re.finditer(r'^- \[[xX]\] (.+?)\s*$', body or '', re.MULTILINE)} & {YES, NO}
+
+
+def brief(route):
+    return ', '.join(filter(None, (route['version'] and f"v{route['version']}", f"{len(route['points'])} 个点")))
 
 
 def _seconds(text):
@@ -185,19 +236,21 @@ def _seconds(text):
 def main(what, folder, *rest):
     known = read_known(folder)
     (ROOT / 'routes').mkdir(exist_ok=True)
-    if what == 'collect':
+    if what in ('submit', 'review'):
         event, reply = rest
         try:
-            text, accepted = collect(json.loads(Path(event).read_text(encoding='utf-8')), known), True
+            state, text = {'submit': submit, 'review': review}[what](json.loads(Path(event).read_text(encoding='utf-8')), known)
         except Refused as error:
-            text, accepted = f'没收录: {error}\n\n改好后编辑这条投稿, 会自动再收一次。', False
+            state, text = 'refused', f'没收录: {error}\n\n这条先关上, 改好后直接编辑它, 会重新检查。'
         except URLError as error:
             raise SystemExit(f'附件没下载下来: {error}')
         Path(reply).write_text(text, encoding='utf-8')
-        print(text or '和已经收录的一样')
+        print(state, text, sep='\n')
         if os.environ.get('GITHUB_OUTPUT'):
             with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
-                output.write(f'accepted={str(accepted).lower()}\n')
+                output.write(f'state={state}\n')
+        if state != 'accepted':
+            return
     build(known)
 
 

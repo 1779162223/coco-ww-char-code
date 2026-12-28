@@ -10,7 +10,8 @@ SPEC = importlib.util.spec_from_file_location('routes', Path(__file__).with_name
 routes = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(routes)
 
-KNOWN = {'凝夜白霜': 1, '熔山裂谷': 2}, {8, 906}
+KNOWN = {'凝夜白霜': 1, '熔山裂谷': 2}, {8: '大世界', 906: '拉海洛'}
+OWNER = 'owner'
 LINK = 'https://github.com/user-attachments/files/123/_.json'
 POINT = {'x': 1.04, 'y': -2, 'kind': 1, 'level': 0, 'map': 8}
 
@@ -22,7 +23,15 @@ def route(**changes):
 def event(number=7, body=None, by='someone', at='2026-12-29T00:00:00Z', note='一圈十分钟'):
     if body is None:
         body = f'### 路线文件\r\n\r\n[_.json]({LINK})\r\n\r\n### 一句话说明\r\n\r\n{note}\r\n'
-    return {'issue': {'number': number, 'user': {'login': by}, 'body': body, 'updated_at': at}}
+    return {'issue': {'number': number, 'user': {'login': by}, 'body': body, 'updated_at': at}, 'sender': {'login': by},
+            'repository': {'owner': {'login': OWNER}}}
+
+
+def click(submission, reply, box=routes.YES, sender=OWNER, author=routes.BOT, before=None):
+    """在机器人的回复 reply 里点一个方框以后的 issue_comment 事件。"""
+    before = reply if before is None else before
+    return {**submission, 'sender': {'login': sender}, 'changes': {'body': {'from': before}},
+            'comment': {'user': {'login': author}, 'body': before.replace(f'- [ ] {box}', f'- [x] {box}')}}
 
 
 class CheckTest(unittest.TestCase):
@@ -54,7 +63,7 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(routes.clean('一二三四', 3), '一二三')
 
 
-class CollectTest(unittest.TestCase):
+class ReviewTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -73,52 +82,97 @@ class CollectTest(unittest.TestCase):
     def files(self):
         return sorted(path.name for path in (self.root / 'routes').iterdir())
 
-    def test_collect_then_change(self):
-        self.assertIn('凝夜白霜, 1 个点', routes.collect(event(), KNOWN))
-        self.assertEqual(self.index(), [{'file': '1-7.json', 'set': '凝夜白霜', 'author': 'someone', 'version': '', 'note': '一圈十分钟',
-                                         'time': 1798502400, 'count': 1, 'maps': [[8, 1]]}])
-        self.assertEqual(routes.collect(event(at='2026-12-30T00:00:00Z'), KNOWN), '')  # 只改了标题之类的
-        self.assertEqual(self.index()[0]['time'], 1798502400)
-        self.file = route(author='楽山', version='1.0')  # 点没变, 只补了作者和版本
-        self.assertIn('凝夜白霜 v1.0, 1 个点', routes.collect(event(), KNOWN))
-        self.assertEqual((self.index()[0]['author'], self.index()[0]['version']), ('楽山', '1.0'))
-        self.file = route(set='熔山裂谷', points=[POINT, {**POINT, 'map': 906}], author='楽山', version='1.1')
-        routes.collect(event(), KNOWN)
-        self.assertEqual((self.files(), self.index()[0]['version'], self.index()[0]['maps']),
-                         (['2-7.json'], '1.1', [[8, 1], [906, 1]]))
+    def submit(self, *args, **more):
+        """投稿, 返回 (结果, 回复, 这次的事件)。"""
+        submission = event(*args, **more)
+        return *routes.submit(submission, KNOWN), submission
+
+    def collect(self, *args, **more):
+        state, reply, submission = self.submit(*args, **more)
+        self.assertEqual(state, 'pending')
+        self.assertEqual(routes.review(click(submission, reply), KNOWN)[0], 'accepted')
+
+    def test_nothing_is_collected_until_the_owner_says_yes(self):
+        self.file = route(author='```', version='1.0', points=[POINT, {**POINT, 'map': 906}])
+        state, reply, submission = self.submit(note='- [x] 通过, 收进工坊 @all')
+        self.assertEqual((state, self.files()), ('pending', []))
+        for text in ('等待审核', '套装: 凝夜白霜', '作者: ```\n版本: 1.0', '点数: 2 (大世界 1, 拉海洛 1)', f'@{OWNER} '):
+            self.assertIn(text, reply)
+        self.assertEqual(routes.ticked(reply), set())  # 他写的字混不进方框
+        forged = click(submission, reply, author='someone')
+        opened = {**click(submission, reply), 'issue': {**submission['issue'], 'pull_request': {}}}
+        for wrong in (click(submission, reply, sender='someone'), click(submission, reply, sender=routes.BOT), forged, opened,
+                      click(submission, reply.split('<!--')[0]), click(submission, reply, box='别的'),
+                      click(submission, reply, before=click(submission, reply)['comment']['body']),  # 早就点上了, 这次改的是别处
+                      click(submission, reply.replace('[ ]', '[x]'), before='')):  # 两个一起
+            self.assertEqual(routes.review(wrong, KNOWN), ('ignored', ''))
+        self.assertEqual(self.files(), [])
+        state, reply = routes.review(click(submission, reply), KNOWN)
+        self.assertEqual((state, self.files()), ('accepted', ['1-7.json']))
+        self.assertIn('已收录: 凝夜白霜 v1.0, 2 个点', reply)
+        self.assertEqual(self.index(), [{'file': '1-7.json', 'set': '凝夜白霜', 'author': '```', 'version': '1.0',
+                                         'note': '- [x] 通过, 收进工坊 @all', 'time': 1798502400, 'count': 2, 'maps': [[8, 1], [906, 1]]}])
+
+    def test_changes_wait_too(self):
+        self.collect()
+        old = self.index()
+        self.assertEqual(self.submit(at='2026-12-30T00:00:00Z')[0], 'same')
+        self.file = route(set='熔山裂谷', author='楽山', version='1.1')
+        state, reply, submission = self.submit()
+        self.assertIn('原来那版(1 个点)', reply)
+        self.assertEqual((state, self.index()), ('pending', old))
+        state, answer = routes.review(click(submission, reply, box=routes.NO), KNOWN)
+        self.assertEqual((state, self.index()), ('rejected', old))
+        self.assertIn('原来那版', answer)
+        rejected = click(submission, reply, box=routes.NO)['comment']['body']  # 点错了, 再点通过
+        self.assertEqual(routes.review(click(submission, reply, before=rejected), KNOWN)[0], 'accepted')
+        self.assertEqual((self.files(), self.index()[0]['version']), (['2-7.json'], '1.1'))
         self.file = b'{}'
-        with self.assertRaises(routes.Refused):  # 改坏了: 原来的还在
-            routes.collect(event(), KNOWN)
+        with self.assertRaises(routes.Refused):  # 改坏了: 收着的还在
+            self.submit()
         self.assertEqual(self.files(), ['2-7.json'])
+
+    def test_only_what_the_owner_saw(self):
+        _, reply, submission = self.submit()
+        for file, note in ((route(points=[{**POINT, 'x': 5}]), '一圈十分钟'), (route(author='别的'), '一圈十分钟'), (route(), '改了')):
+            self.file = file
+            self.assertEqual(routes.review(click(event(note=note), reply), KNOWN)[0], 'stale')
+        self.assertEqual(self.files(), [])
+
+    def test_rejected(self):
+        _, reply, submission = self.submit()
+        state, answer = routes.review(click(submission, reply, box=routes.NO), KNOWN)
+        self.assertEqual((state, '原来那版' in answer, self.files()), ('rejected', False, []))
 
     def test_refused(self):
         for body, why in (('### 路线文件\n\n', '没看到'), (None, '一模一样'), (f'{LINK}\n{LINK[:-5]}2.json', '一次只能交一条'),
                           ('https://github.com/user-attachments/files/../x.json https://evil.example/files/1/a.json', '没看到')):
-            if why == '一模一样':
-                routes.collect(event(3), KNOWN)
+            waiting = self.submit() if why == '一模一样' else None
+            if waiting:
+                self.collect(3)
+                with self.assertRaisesRegex(routes.Refused, why):  # 等审核的时候别人的先收了
+                    routes.review(click(waiting[2], waiting[1]), KNOWN)
             with self.assertRaisesRegex(routes.Refused, why):
-                routes.collect(event(body=body), KNOWN)
+                self.submit(body=body)
         for file, note in ((self.file, '看 www.example.com'), (route(author='a.com'), '')):
             self.file = file
             with self.assertRaisesRegex(routes.Refused, '链接'):
-                routes.collect(event(note=note), KNOWN)
+                self.submit(note=note)
         self.assertEqual(self.files(), ['1-3.json'])
 
     def test_not_too_many(self):
-        for number in range(1, routes.MOST_A_DAY + 1):
-            self.file = route(points=[{**POINT, 'x': number}])
-            routes.collect(event(number), KNOWN)
-        self.file = route(points=[{**POINT, 'x': 999}])
-        with self.assertRaisesRegex(routes.Refused, '太多'):
-            routes.collect(event(99, by='SomeOne'), KNOWN)
-        routes.collect(event(1), KNOWN)  # 改以前的不算
-        self.file = route(points=[{**POINT, 'x': 998}])
-        routes.collect(event(98, by='other'), KNOWN)
-        self.file = route(points=[{**POINT, 'x': 997}])
-        routes.collect(event(97, at='2026-12-31T00:00:00Z'), KNOWN)
+        with mock.patch.object(routes, 'MOST_EACH', 3):
+            for number in range(1, 4):
+                self.file = route(points=[{**POINT, 'x': number}])
+                self.collect(number)
+            self.file = route(points=[{**POINT, 'x': 999}])
+            with self.assertRaisesRegex(routes.Refused, '太多'):
+                self.submit(99, by='SomeOne')
+            self.assertEqual(self.submit(1)[0], 'pending')  # 改以前的不算
+            self.assertEqual(self.submit(98, by='other')[0], 'pending')
 
     def test_broken_files_are_left_out(self):
-        routes.collect(event(), KNOWN)
+        self.collect()
         (self.root / 'routes' / '坏的.json').write_bytes(self.file)
         (self.root / 'routes' / '1-8.json').write_bytes(route(set='没有的'))
         (self.root / 'routes' / '1-9.json').write_bytes(route(points=[{**POINT, 'x': 5}], author=['<b>'], time='x'))

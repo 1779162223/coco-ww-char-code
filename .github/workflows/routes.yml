@@ -1,9 +1,12 @@
 name: Collect Routes
 
-# 刷声骸路线: 收投稿(用 .github/ISSUE_TEMPLATE/route.yml 开的 issue)存进 routes/, 生成 coco-ww 读的 routes.json
+# 刷声骸路线: 投稿(用 .github/ISSUE_TEMPLATE/route.yml 开的 issue)只查格式, 回复等待审核;
+# 仓库主人点了回复里的「通过」才存进 routes/, 重新生成 coco-ww 读的 routes.json
 on:
   issues:
     types: [opened, edited]
+  issue_comment:
+    types: [edited]
   push:
     branches: [main]
     paths: ['routes/**', 'scripts/routes.py']
@@ -20,12 +23,21 @@ concurrency:
 
 jobs:
   collect:
+    # 评论谁都能写: 只有仓库主人改了机器人那条等待审核的回复才往下走(脚本里还会再查一遍)
     if: >-
-      github.event_name != 'issues' ||
-      ((contains(github.event.issue.body, '### 路线文件') || startsWith(github.event.issue.title, '刷声骸路线')) &&
-       (github.event.action == 'opened' || github.event.changes.body))
+      github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issues' &&
+       (contains(github.event.issue.body, '### 路线文件') || startsWith(github.event.issue.title, '刷声骸路线')) &&
+       (github.event.action == 'opened' || github.event.changes.body)) ||
+      (github.event_name == 'issue_comment' && !github.event.issue.pull_request &&
+       github.event.sender.login == github.repository_owner &&
+       github.event.comment.user.login == 'github-actions[bot]' &&
+       contains(github.event.comment.body, '<!-- coco-route '))
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      EVENT: ${{ github.event_name }}
+      NUMBER: ${{ github.event.issue.number }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,30 +52,26 @@ jobs:
           done
 
       # 投稿的内容只让脚本从事件文件里读, 不往命令里填
-      - name: Collect and push
+      - name: Check the submission
+        id: submit
+        if: github.event_name == 'issues'
+        run: python3 -I scripts/routes.py submit "$RUNNER_TEMP/known" "$GITHUB_EVENT_PATH" "$RUNNER_TEMP/reply.md"
+
+      - name: Collect if approved, and push
         id: collect
-        env:
-          EVENT: ${{ github.event_name }}
-          NUMBER: ${{ github.event.issue.number }}
+        if: github.event_name != 'issues'
         run: bash scripts/routes_push.sh
 
       - name: Reply
-        if: github.event_name == 'issues'
+        if: steps.submit.outputs.state || steps.collect.outputs.state
         env:
           GH_TOKEN: ${{ github.token }}
-          NUMBER: ${{ github.event.issue.number }}
-          ACCEPTED: ${{ steps.collect.outputs.accepted }}
-        run: |
-          if [ -s "$RUNNER_TEMP/reply.md" ]; then
-            gh issue comment "$NUMBER" -R "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/reply.md"
-          fi
-          if [ "$ACCEPTED" = true ]; then
-            gh issue close "$NUMBER" -R "$GITHUB_REPOSITORY"
-          fi
+          STATE: ${{ steps.submit.outputs.state || steps.collect.outputs.state }}
+        run: bash scripts/routes_reply.sh
 
       - name: Say it broke
-        if: failure() && github.event_name == 'issues'
+        if: failure() && github.event.issue.number
         env:
           GH_TOKEN: ${{ github.token }}
-          NUMBER: ${{ github.event.issue.number }}
-        run: gh issue comment "$NUMBER" -R "$GITHUB_REPOSITORY" --body "收录程序出错了, 不是你的问题。过一会儿编辑一下这条投稿, 会再收一次。"
+          AGAIN: ${{ github.event_name == 'issues' && '编辑一下这条投稿, 会再查一次' || '把方框点掉再点一次' }}
+        run: gh issue comment "$NUMBER" -R "$GITHUB_REPOSITORY" --body "收录程序出错了, 不是你的问题。过一会儿$AGAIN。"

@@ -1,12 +1,12 @@
 name: 投稿刷声骸路线
-description: 把 coco-ww 导出的路线文件拖进来, 提交后自动收录
+description: 把 coco-ww 导出的路线文件拖进来, 审核通过后收进工坊
 title: "刷声骸路线"
 body:
   - type: upload
     id: file
     attributes:
       label: 路线文件
-      description: 在 coco-ww 的「悬浮大地图」页导出的 .json, 拖到这里。一次一条, 提交后所有人都能下载。作者和版本用文件里填的。
+      description: 在 coco-ww 的「悬浮大地图」页导出的 .json, 拖到这里。一次一条, 审核通过后所有人都能下载。作者和版本用文件里填的。
     validations:
       required: true
       accept: ".json"
